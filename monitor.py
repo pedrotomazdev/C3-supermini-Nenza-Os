@@ -11,6 +11,7 @@ if DIAGNOSTICO_MEMORIA:
 
 INTERVALO_METEOROLOGIA_MS = 60_000
 estado = ("CONECTANDO", None)
+revisao_poll_alertas = 0
 acao_pc = (None, "")
 alerta_atual = None
 estado_alerta = None
@@ -177,7 +178,7 @@ def processar_acao_pc(wifi, host, token):
     acao_pc = (None, resultado)
 
 def monitorar_servidor(wifi=None):
-    global estado
+    global estado, revisao_poll_alertas
 
     import gc
     import network
@@ -302,6 +303,7 @@ def monitorar_servidor(wifi=None):
                     except (OSError, RuntimeError, ValueError, TypeError,
                             AttributeError, OverflowError, MemoryError) as erro:
                         print("[ALERTAS][POLL]", erro)
+                revisao_poll_alertas += 1
             sleep_ms(50)
 
 
@@ -418,6 +420,14 @@ def ultima_amostra():
     return 0, (None,) * 8
 
 
+def ultima_meteorologia():
+    if trava_historico is not None:
+        with trava_historico:
+            amostra = historico_meteorologia[-1] if historico_meteorologia else None
+            return revisao_meteorologia, amostra
+    return 0, None
+
+
 def revisao_grafico(metrica):
     return (
         revisao_meteorologia
@@ -439,7 +449,7 @@ def consultar_historico_meteorologia(endereco, host_porta):
     global historico_meteorologia, revisao_meteorologia
 
     requisicao = (
-        "GET /api/meteorologia/historico HTTP/1.0\r\nHost: {}\r\n"
+        "GET /api/meteorologia/historico/ultima-hora HTTP/1.0\r\nHost: {}\r\n"
         "Connection: close\r\n\r\n"
     ).format(host_porta).encode()
     dados = consultar_api(endereco, requisicao)

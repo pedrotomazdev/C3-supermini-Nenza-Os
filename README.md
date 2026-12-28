@@ -9,7 +9,7 @@ Firmware em **MicroPython** para uma **ESP32-C3 SuperMini** com display OLED SSD
 - O motor usa o tempo decorrido e limita a atualização do OLED a até 25 quadros/s. A composição das transições reserva dois buffers de 1 KiB.
 
 - O relógio de Brasília sincroniza via NTP quando há internet e mostra traços enquanto a data do RTC estiver indisponível.
-- Painel com relógio ampliado, logo Nenza, bateria do NenzaHub, conexão e ping. Qualquer botão abre o menu a partir da tela inicial ou do descanso de tela.
+- Painel com relógio ampliado, logo Nenza, bateria do NenzaHub, conexão, ping, temperatura e pressão; temperatura e pressão aparecem na faixa inferior. Qualquer botão abre o menu a partir da tela inicial ou do descanso de tela.
 - Firmware dividido em módulos de configuração, periféricos, telas, descanso de tela, monitoramento e transporte HTTP. A thread de rede continua separada do loop do OLED.
 - Gráficos com buffer circular de 60 amostras e reutilização do buffer de desenho. O cliente HTTP fecha o socket antes de decodificar o JSON. O diagnóstico de memória pode ser ativado em `config.py`.
 - As credenciais de Wi-Fi, API e serviços são lidas diretamente de `secrets.py`; não há portal nem configuração de rede pelo menu.
@@ -25,11 +25,12 @@ Firmware em **MicroPython** para uma **ESP32-C3 SuperMini** com display OLED SSD
 - Mostra estados de conexão como `CONECTANDO`, `LIVE`, `ALERTA`, `SEM WIFI`, `API FALHOU` e `ERRO REDE`.
 - Preserva o último conjunto de telas recebido quando a API deixa de responder, exibindo a indicação de cache.
 - Mantém até **60 amostras** para ping, CPU, RAM, temperatura e uso da GPU, sinal Wi-Fi, bateria e disco.
-- Acrescenta os gráficos de temperatura e pressão com buckets da última hora obtidos em `http://<IP-LOCAL>:8084/api/meteorologia/historico`, atualizados a cada minuto.
+- Acrescenta os gráficos de temperatura e pressão com buckets da última hora obtidos em `http://<IP-LOCAL>:8084/api/meteorologia/historico/ultima-hora`, atualizados a cada minuto.
 
 ### Alertas do NenzaHub
 
 - Consulta `GET /api/alertas/pendentes` a cada **20 segundos**, usando `NENZA_TOKEN` no cabeçalho Bearer.
+- Durante o deep sleep, pode acordar por temporizador no intervalo configurado em Ajustes, consultar alertas e voltar a dormir se não houver nenhum pendente.
 - Mostra o primeiro alerta pendente em uma tela prioritária; os botões 1 e 2 rolam a mensagem para cima e para baixo, e o botão 3 confirma. A confirmação envia `POST /api/alertas/<id>/ack` com `{"origem":"esp32"}`; se falhar, o alerta continua na tela para permitir nova tentativa.
 - Alertas `info` não tocam; `atencao` toca uma vez, `atrasado` toca duas vezes e `critico` repete o aviso até o ACK ser aceito.
 - A tela remove acentos comuns e substitui caracteres não ASCII sem mapeamento por `?`, evitando glifos inválidos no OLED.
@@ -49,6 +50,7 @@ Os nomes dos comandos são enviados conforme os identificadores definidos em `ME
 - Os gráficos exibem ping, temperatura da CPU e GPU, uso da RAM e GPU, sinal Wi-Fi, bateria e disco.
 - Menu em carrossel com ícones em pixel art, transições entre telas e navegação durante o movimento.
 - Navegação por três botões físicos, com ações de toque curto e longo.
+- Deep sleep opcional após inatividade, configurável em Ajustes; os botões 1 e 2 acordam a placa, e consultas temporizadas podem verificar alertas durante o sono.
 - Favoritos persistentes para atalhos de comandos do PC.
 - Favorito persistente por **NVS**.
 - Temporizador de foco de **25 minutos**.
@@ -89,6 +91,8 @@ Toque no botão 1 (GPIO0) para ir ao item anterior, no botão 2 (GPIO1) para ava
 | Configurações | Anterior / próximo | Abrir opção ou voltar |
 | Volume do buzzer | Diminuir / aumentar em passos de 10% | Salvar |
 | Brilho do LED | Diminuir / aumentar em passos de 10% | Salvar |
+| Sono profundo | Tempo anterior / próximo | Salvar |
+| Alertas no sono | Intervalo anterior / próximo | Salvar |
 | Modo foco | — | Cancelar |
 | Tela da API ou resultado de comando | Voltar ao menu e navegar | Voltar ao menu |
 
@@ -222,7 +226,7 @@ O monitor publica snapshots e mensagens como tuplas. O histórico tem 60 posiç�
 
 A thread mantém as operações bloqueantes de Wi-Fi, DNS, e HTTP fora do loop do OLED. Uma migração para `uasyncio` exigiria operações de rede cooperativas para preservar essa separação. O custo da pilha da thread continua presente.
 
-O cliente HTTP implementado em `consultar_api()` aceita respostas JSON com `Content-Length` e também transferência `chunked`, com limite de corpo de **16.384 bytes**.
+O cliente HTTP implementado em `consultar_api()` aceita respostas JSON com `Content-Length`, transferência `chunked` ou corpo delimitado pelo fechamento da conexão, com limite de **16.384 bytes**.
 
 ## Configurações e valores padrão
 
@@ -233,10 +237,14 @@ O cliente HTTP implementado em `consultar_api()` aceita respostas JSON com `Cont
 | Atualização da API | 15 s |
 | Histórico de gráficos | 60 amostras |
 | Inatividade até descanso de tela | 60 s |
+| Deep sleep por inatividade | Desativado; 1, 5, 10 ou 30 min |
+| Consulta de alertas durante deep sleep | 5 min por padrão; desativada, 1, 5, 10 ou 30 min |
 | Temporizador de foco | 25 min |
 | Descanso de tela | Nenza DVD após 60 s |
 
 Configurações salvas em NVS podem substituir os valores iniciais.
+
+O tempo de deep sleep é contado desde a última interação; a placa dorme depois que o descanso de tela já começou. Enquanto um alerta estiver aberto ou o modo foco estiver ativo, o deep sleep fica suspenso. Os botões 1 e 2 (GPIO0/1) acordam a placa; o botão 3 (GPIO2) não é fonte de wake porque esse GPIO é um pino de strapping. Com consultas durante o sono ativadas, o temporizador acorda a placa no intervalo selecionado, o firmware reconecta ao Wi-Fi e verifica os alertas; sem alerta pendente, volta a dormir. O tempo de boot e reconexão acrescenta alguns segundos entre as consultas efetivas. Se um alerta for encontrado, a placa permanece acordada para mostrá-lo e permitir o ACK. Cada wake reinicia o ESP32-C3 e reconecta ao Wi-Fi. O firmware precisa oferecer `esp32.wake_on_gpio` e `machine.wake_reason` ou `machine.wake_pins`; valide essas APIs no build MicroPython instalado.
 
 ## Limitações conhecidas e pontos de atenção
 

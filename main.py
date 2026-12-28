@@ -57,7 +57,9 @@ from machine import Pin, SoftI2C
 from ssd1306 import SSD1306_I2C
 from time import sleep_ms, ticks_add, ticks_diff, ticks_ms, time
 from config import (
-    AMOSTRAS, GRAFICOS, INATIVIDADE_MS, POMODORO_MS, TITULOS,
+    AMOSTRAS, GRAFICOS, INATIVIDADE_MS, OPCOES_DEEP_SLEEP_S,
+    OPCOES_INTERVALO_ALERTAS_S,
+    POMODORO_MS, TITULOS,
     QUADRO_MS, GPIO_BOTOES, GPIO_CONFIRMAR, GPIO_ENCODER,
     TRANSICOES_ENCODER,
     GPIO_BUZZER, VOLUME_BUZZER,
@@ -74,9 +76,12 @@ from perifericos import (
     Botao, Buzzer, Encoder, ler_config, salvar_config,
 )
 from telas import (
-    CONFIG_ROTACAO, CONFIG_VOLUME, CONFIG_BRILHO_LED, CONFIG_VOLTAR,
+    CONFIG_ROTACAO, CONFIG_VOLUME, CONFIG_BRILHO_LED, CONFIG_DEEP_SLEEP,
+    CONFIG_INTERVALO_ALERTAS, CONFIG_VOLTAR,
     ACOES_FAVORITAS, MENU, PASSO_CARROSSEL,
-    desenhar_acao, desenhar_brilho_led, desenhar_foco, desenhar_grafico,
+    desenhar_acao, desenhar_brilho_led, desenhar_deep_sleep,
+    desenhar_intervalo_alertas, desenhar_foco,
+    desenhar_grafico,
     desenhar_alerta, desenhar_menu, desenhar_painel, desenhar_tela, desenhar_volume,
     quebrar_mensagem_alerta,
 )
@@ -123,6 +128,88 @@ def atualizar_led_rgb(leds, aceso, cor, brilho):
         led.value(1 - int(ligado) if led_invertido else int(ligado))
 
 
+def acordou_por_temporizador():
+    import machine
+
+    try:
+        reset_cause = getattr(machine, "reset_cause", None)
+        deepsleep_reset = getattr(machine, "DEEPSLEEP_RESET", None)
+        if not callable(reset_cause) or deepsleep_reset is None:
+            raise RuntimeError("reset_cause indisponivel")
+        if reset_cause() != deepsleep_reset:
+            return False
+        wake_reason = getattr(machine, "wake_reason", None)
+        rtc_wake = getattr(machine, "RTC_WAKE", None)
+        if callable(wake_reason) and rtc_wake is not None:
+            return wake_reason() == rtc_wake
+        wake_pins = getattr(machine, "wake_pins", None)
+        if callable(wake_pins):
+            pinos = wake_pins()
+            if not isinstance(pinos, (tuple, list)):
+                raise RuntimeError("wake_pins retornou um valor invalido")
+            return not pinos
+        raise RuntimeError("wake_reason/wake_pins indisponiveis")
+    except (AttributeError, OSError, RuntimeError) as erro:
+        print("[ENERGIA] Wake por temporizador indisponivel:", erro)
+        return False
+
+
+def entrar_em_deep_sleep(
+    oled, oled_pronto, leds_rgb, buzzer, botoes, wifi, intervalo_alertas_s,
+):
+    import esp32
+    import machine
+    from machine import deepsleep
+
+    tem_motivo_wake = (
+        callable(getattr(machine, "wake_reason", None))
+        and getattr(machine, "RTC_WAKE", None) is not None
+    )
+    tem_pinos_wake = callable(getattr(machine, "wake_pins", None))
+    if intervalo_alertas_s and not (tem_motivo_wake or tem_pinos_wake):
+        raise RuntimeError("wake_reason/wake_pins necessarios para consultas temporizadas")
+    esp32.wake_on_gpio(
+        pins=tuple(botao.pin for botao in botoes[:len(GPIO_BOTOES)]),
+        level=esp32.WAKEUP_ALL_LOW,
+    )
+    try:
+        buzzer.desligar()
+    except (OSError, RuntimeError, ValueError) as erro:
+        print("[ENERGIA][BUZZER]", erro)
+    try:
+        atualizar_led_rgb(leds_rgb, False, (0, 0, 0), 0)
+    except (OSError, RuntimeError, ValueError) as erro:
+        print("[ENERGIA][LED]", erro)
+    if oled_pronto:
+        try:
+            oled.poweroff()
+        except (OSError, RuntimeError, ValueError) as erro:
+            print("[ENERGIA][OLED]", erro)
+    if wifi is not None:
+        try:
+            wifi.active(False)
+        except (OSError, RuntimeError) as erro:
+            print("[ENERGIA][WIFI]", erro)
+    try:
+        if intervalo_alertas_s:
+            deepsleep(intervalo_alertas_s * 1000)
+        else:
+            deepsleep()
+    except (OSError, RuntimeError, ValueError) as erro:
+        if oled_pronto:
+            try:
+                oled.poweron()
+            except (OSError, RuntimeError, ValueError) as erro_oled:
+                print("[ENERGIA][OLED]", erro_oled)
+        raise
+    if oled_pronto:
+        try:
+            oled.poweron()
+        except (OSError, RuntimeError, ValueError) as erro:
+            print("[ENERGIA][OLED]", erro)
+    raise RuntimeError("machine.deepsleep retornou sem reiniciar")
+
+
 def main(wifi=None):
     _executar_interface(wifi)
 
@@ -130,11 +217,13 @@ def main(wifi=None):
 def _executar_interface(wifi=None):
     global _monitor_pronto
 
+    timer_wake = acordou_por_temporizador()
     from esp32 import NVS
 
     leds_rgb = inicializar_led_rgb()
     buzzer = Buzzer(GPIO_BUZZER, VOLUME_BUZZER)
-    buzzer.tocar(Buzzer.SOM_INICIAL, ticks_ms())
+    if not timer_wake:
+        buzzer.tocar(Buzzer.SOM_INICIAL, ticks_ms())
     i2c = SoftI2C(sda=Pin(GPIO_I2C_SDA), scl=Pin(GPIO_I2C_SCL), freq=I2C_FREQ, timeout=I2C_TIMEOUT_US)
     ultimo_clique = ticks_ms()
 
@@ -147,6 +236,12 @@ def _executar_interface(wifi=None):
     rotacao = ler_config(nvs, "rotacao", 0, 1)
     volume_buzzer = ler_config(nvs, "volume", VOLUME_BUZZER, 100)
     brilho_led_rgb = ler_config(nvs, "brilho_led", BRILHO_LED_RGB, 100)
+    deep_sleep_indice = ler_config(
+        nvs, "deep_sleep_idx", 0, len(OPCOES_DEEP_SLEEP_S) - 1
+    )
+    intervalo_alertas_indice = ler_config(
+        nvs, "poll_sono", 2, len(OPCOES_INTERVALO_ALERTAS_S) - 1
+    )
     buzzer.volume = volume_buzzer
     oled_pronto = False
     botoes = tuple(Botao(pino) for pino in GPIO_BOTOES)
@@ -155,6 +250,11 @@ def _executar_interface(wifi=None):
     encoder = Encoder(GPIO_ENCODER, TRANSICOES_ENCODER) if GPIO_ENCODER is not None else None
     entradas = range(len(botoes) + int(encoder is not None))
     tecla_volta = "3" if GPIO_CONFIRMAR is not None else "2L"
+    revisao_poll_alertas_inicial = monitor.revisao_poll_alertas
+    retorno_ao_sono = (
+        timer_wake
+        and OPCOES_INTERVALO_ALERTAS_S[intervalo_alertas_indice] > 0
+    )
     if not _monitor_thread_started:
         try:
             import gc
@@ -182,12 +282,16 @@ def _executar_interface(wifi=None):
     historico_exibido = None
     painel_exibido = None
     bateria_exibida = None
+    meteorologia_exibida = None
     minuto_exibido = None
     valores_grafico = [None] * AMOSTRAS
     aviso_menu = None
     item_config = None
     editando = False
     editando_led = False
+    editando_deep_sleep = False
+    editando_intervalo_alertas = False
+    deep_sleep_falhou = False
     exibido = None
     carrossel = Movimento()
     indice_carrossel = None
@@ -230,6 +334,8 @@ def _executar_interface(wifi=None):
         snapshot = monitor.estado
         conexao = snapshot[0]
         alerta = monitor.alerta_atual
+        if alerta is not None:
+            retorno_ao_sono = False
         id_alerta = alerta["id"] if alerta is not None else None
         estado_visual_alerta = monitor.estado_alerta
         chave_visual_alerta = (
@@ -317,6 +423,7 @@ def _executar_interface(wifi=None):
                 if indice < len(Buzzer.SONS):
                     buzzer.tocar(Buzzer.SONS[indice], agora)
                 ultimo_clique = agora
+                retorno_ao_sono = False
                 acordou = descanso
                 descanso = False
                 redesenhar = True
@@ -340,6 +447,8 @@ def _executar_interface(wifi=None):
                     item_config = None
                     editando = False
                     editando_led = False
+                    editando_deep_sleep = False
+                    editando_intervalo_alertas = False
                     continue
                 if segundos_foco is not None:
                     if confirmar:
@@ -376,6 +485,16 @@ def _executar_interface(wifi=None):
                             salvar_config(nvs, "brilho_led", brilho_led_rgb)
                             editando_led = False
                             mudou_contexto = True
+                        elif editando_deep_sleep:
+                            salvar_config(nvs, "deep_sleep_idx", deep_sleep_indice)
+                            editando_deep_sleep = False
+                            mudou_contexto = True
+                        elif editando_intervalo_alertas:
+                            salvar_config(
+                                nvs, "poll_sono", intervalo_alertas_indice
+                            )
+                            editando_intervalo_alertas = False
+                            mudou_contexto = True
                         elif editando:
                             salvar_config(nvs, "volume", volume_buzzer)
                             editando = False
@@ -389,14 +508,32 @@ def _executar_interface(wifi=None):
                         elif item_config == CONFIG_BRILHO_LED:
                             editando_led = True
                             mudou_contexto = True
+                        elif item_config == CONFIG_DEEP_SLEEP:
+                            editando_deep_sleep = True
+                            mudou_contexto = True
+                        elif item_config == CONFIG_INTERVALO_ALERTAS:
+                            editando_intervalo_alertas = True
+                            mudou_contexto = True
                         elif item_config == CONFIG_VOLTAR:
                             item_config = None
                             editando = False
                             editando_led = False
+                            editando_deep_sleep = False
+                            editando_intervalo_alertas = False
                             mudou_contexto = True
                     else:
                         if editando_led:
                             brilho_led_rgb = max(0, min(100, brilho_led_rgb + passo * 10))
+                            buzzer.tocar(Buzzer.SONS[1 if passo > 0 else 0], agora)
+                        elif editando_deep_sleep:
+                            deep_sleep_indice = (
+                                deep_sleep_indice + passo
+                            ) % len(OPCOES_DEEP_SLEEP_S)
+                            buzzer.tocar(Buzzer.SONS[1 if passo > 0 else 0], agora)
+                        elif editando_intervalo_alertas:
+                            intervalo_alertas_indice = (
+                                intervalo_alertas_indice + passo
+                            ) % len(OPCOES_INTERVALO_ALERTAS_S)
                             buzzer.tocar(Buzzer.SONS[1 if passo > 0 else 0], agora)
                         elif editando:
                             volume_buzzer = max(0, min(100, volume_buzzer + passo * 10))
@@ -470,6 +607,10 @@ def _executar_interface(wifi=None):
         elif item_config is not None:
             if editando_led:
                 tela_atual = ("led",)
+            elif editando_deep_sleep:
+                tela_atual = ("deep_sleep",)
+            elif editando_intervalo_alertas:
+                tela_atual = ("intervalo_alertas",)
             elif editando:
                 tela_atual = ("volume",)
             else:
@@ -551,6 +692,7 @@ def _executar_interface(wifi=None):
                 and resultado_pc is not acao_exibida)
             or (painel and (
                 monitor.revisao_historico != painel_exibido
+                or monitor.revisao_meteorologia != meteorologia_exibida
                 or bateria_painel != bateria_exibida
                 or minuto_painel != minuto_exibido
                 or conexao != estado_painel_exibido
@@ -582,9 +724,10 @@ def _executar_interface(wifi=None):
                 desenhar_acao(oled, acao_atalho, resultado_pc[1], tecla_volta)
             elif painel:
                 painel_exibido, amostra = monitor.ultima_amostra()
+                meteorologia_exibida, meteorologia = monitor.ultima_meteorologia()
                 bateria_exibida = bateria_painel
                 desenhar_painel(oled, amostra, minuto_painel * 60, bateria_painel,
-                                conexao, round(relevo.valor(agora)))
+                                meteorologia, conexao, round(relevo.valor(agora)))
                 estado_painel_exibido = conexao
                 minuto_exibido = minuto_painel
             elif inicio:
@@ -594,6 +737,17 @@ def _executar_interface(wifi=None):
             elif item_config is not None:
                 if editando_led:
                     desenhar_brilho_led(oled, brilho_led_rgb, tecla_volta + " OK")
+                elif editando_deep_sleep:
+                    desenhar_deep_sleep(
+                        oled, OPCOES_DEEP_SLEEP_S[deep_sleep_indice],
+                        tecla_volta + " OK",
+                    )
+                elif editando_intervalo_alertas:
+                    desenhar_intervalo_alertas(
+                        oled,
+                        OPCOES_INTERVALO_ALERTAS_S[intervalo_alertas_indice],
+                        tecla_volta + " OK",
+                    )
                 elif editando:
                     desenhar_volume(oled, volume_buzzer, tecla_volta + " OK")
                 else:
@@ -645,6 +799,42 @@ def _executar_interface(wifi=None):
         if DIAGNOSTICO_MEMORIA and ticks_diff(agora, ultimo_diagnostico) >= 60_000:
             medir_memoria("Operacao", coletar=False)
             ultimo_diagnostico = agora
+        tempo_deep_sleep_ms = OPCOES_DEEP_SLEEP_S[deep_sleep_indice] * 1000
+        intervalo_alertas_s = OPCOES_INTERVALO_ALERTAS_S[
+            intervalo_alertas_indice
+        ]
+        poll_alertas_concluido = (
+            retorno_ao_sono
+            and monitor.revisao_poll_alertas != revisao_poll_alertas_inicial
+            and alerta is None
+            and monitor.alerta_atual is None
+        )
+        if (
+            not deep_sleep_falhou
+            and (descanso or poll_alertas_concluido)
+            and alerta is None
+            and segundos_foco is None
+            and (
+                poll_alertas_concluido
+                or (
+                    tempo_deep_sleep_ms
+                    and ticks_diff(agora, ultimo_clique) >= tempo_deep_sleep_ms
+                )
+            )
+            and all(botao.pin.value() for botao in botoes)
+        ):
+            try:
+                entrar_em_deep_sleep(
+                    oled, oled_pronto, leds_rgb, buzzer, botoes, wifi,
+                    intervalo_alertas_s,
+                )
+            except (ImportError, AttributeError, OSError, RuntimeError,
+                    TypeError, ValueError) as erro:
+                print("[ENERGIA] Deep sleep indisponivel:", erro)
+                deep_sleep_falhou = True
+                redesenhar = True
+                envio_oled_pendente = True
+                brilho_led_anterior = -1
         sleep_ms(5)
 
 

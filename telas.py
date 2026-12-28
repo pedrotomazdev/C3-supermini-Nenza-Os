@@ -88,6 +88,8 @@ ICONES_MENU = {
     "rotacao": b"\x0e\x32\x42\x47\xe2\x42\x4c\x70",
     "volume": b"\x01\x03\x07\x7f\x7f\x07\x03\x01",
     "brilho_led": b"\x3c\x42\x99\xa5\xa5\x99\x42\x3c",
+    "sono_profundo": b"\x0c\x1e\x3c\x78\x78\x3c\x1e\x0c",
+    "alerta_sono": b"\x3c\x42\x81\x99\x81\x42\x3c\x00",
     "voltar": b"\x00\x10\x20\x7e\x20\x10\x00\x00",  # arrow-left
     "wifi": b"\x00\x7e\x81\x3c\x42\x18\x00\x18",
     "painel": b"\x10\x28\x44\x82\x44\x54\x54\x7c",  # house
@@ -151,7 +153,7 @@ def capsula(oled, x, y, largura):
         oled.fill_rect(x, y + 1, largura, 2, 1)
 
 
-def desenhar_painel(oled, amostra, utc, bateria, conexao, relevo=0):
+def desenhar_painel(oled, amostra, utc, bateria, meteorologia, conexao, relevo=0):
     ping = amostra[0]
     ano, mes, dia, hora, minuto, *_ = gmtime(max(0, utc - 3 * 3600))
     horario = "{:02d}:{:02d}".format(hora, minuto) if ano >= 2025 else "--:--"
@@ -160,6 +162,19 @@ def desenhar_painel(oled, amostra, utc, bateria, conexao, relevo=0):
     ping_texto = "--ms" if ping is None or ping < 0 else "{:.0f}ms".format(ping)
     if len(ping_texto) > 6:
         ping_texto = "999+ms"
+    temperatura, pressao = (
+        (None, None) if meteorologia is None else meteorologia
+    )
+    temperatura_texto = (
+        "--.-°C" if temperatura is None else "{:.1f}°C".format(temperatura)
+    )
+    pressao_texto = (
+        "----hPa" if pressao is None else "{:.0f}hPa".format(pressao)
+    )
+    if len(temperatura_texto) > 10:
+        temperatura_texto = "--.-°C"
+    if len(pressao_texto) > 10:
+        pressao_texto = "----hPa"
     oled.fill(0)
     desenhar_icone(oled, ICONES_MENU[4], 3, 3, 1)
     desenhar_texto_pequeno(oled, bateria_texto, 14, 4)
@@ -174,6 +189,8 @@ def desenhar_painel(oled, amostra, utc, bateria, conexao, relevo=0):
     desenhar_texto_pequeno(oled, ping_texto, x_ping, 4)
     digitos_grandes(oled, horario, 34, 16)
     desenhar_texto_pequeno(oled, data, 54, 34)
+    desenhar_texto_pequeno(oled, temperatura_texto, 3, 51)
+    desenhar_texto_pequeno(oled, pressao_texto, 125 - 4 * len(pressao_texto), 51)
     desenhar_logo_nenza(oled, 43, 49 - relevo)
 
 
@@ -248,12 +265,15 @@ def desenhar_alerta(oled, alerta, estado, tecla_confirmar, linhas_mensagem, desl
 
 CONFIG_ITENS = (
     ("Girar 180", "rotacao"), ("Volume", "volume"),
-    ("Brilho LED", "brilho_led"), ("Voltar", "voltar"),
+    ("Brilho LED", "brilho_led"), ("Sono profundo", "sono_profundo"),
+    ("Alertas no sono", "alerta_sono"), ("Voltar", "voltar"),
 )
 CONFIG_ROTACAO = 0
 CONFIG_VOLUME = 1
 CONFIG_BRILHO_LED = 2
-CONFIG_VOLTAR = 3
+CONFIG_DEEP_SLEEP = 3
+CONFIG_INTERVALO_ALERTAS = 4
+CONFIG_VOLTAR = 5
 
 
 def desenhar_cabecalho(oled, titulo):
@@ -280,6 +300,24 @@ def desenhar_brilho_led(oled, brilho, confirmacao):
     largura = max(0, min(108, 108 * brilho // 100))
     if largura:
         oled.fill_rect(10, 40, largura, 6, 1)
+    oled.text("1:-  2:+", 3, 56)
+    oled.text(confirmacao, 125 - len(confirmacao) * 8, 56)
+
+
+def desenhar_deep_sleep(oled, segundos, confirmacao):
+    oled.fill(0)
+    desenhar_cabecalho(oled, "Sono profundo")
+    texto = "Desativado" if segundos == 0 else "{} min".format(segundos // 60)
+    oled.text(texto, (128 - len(texto) * 8) // 2, 24)
+    oled.text("1:-  2:+", 3, 56)
+    oled.text(confirmacao, 125 - len(confirmacao) * 8, 56)
+
+
+def desenhar_intervalo_alertas(oled, segundos, confirmacao):
+    oled.fill(0)
+    desenhar_cabecalho(oled, "Alertas no sono")
+    texto = "Desativado" if segundos == 0 else "{} min".format(segundos // 60)
+    oled.text(texto, (128 - len(texto) * 8) // 2, 24)
     oled.text("1:-  2:+", 3, 56)
     oled.text(confirmacao, 125 - len(confirmacao) * 8, 56)
 

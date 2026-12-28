@@ -55,8 +55,24 @@ def ler_conteudo(conexao, tamanho, em_blocos, limite=16_384):
             corpo.extend(bloco)
             del bloco
 
-    if tamanho is None or not 0 < tamanho <= limite:
-        raise ValueError("Tamanho da resposta invalido")
+    if tamanho is None:
+        corpo = bytearray()
+        while True:
+            restante = limite - len(corpo)
+            bloco = conexao.read(min(512, restante + 1))
+            if not bloco:
+                break
+            if len(bloco) > restante:
+                raise ValueError("Resposta grande demais")
+            corpo.extend(bloco)
+        if not corpo:
+            raise ValueError("Resposta sem corpo")
+        return corpo
+
+    if tamanho <= 0:
+        raise ValueError("Content-Length invalido: {}".format(tamanho))
+    if tamanho > limite:
+        raise ValueError("Resposta grande demais")
     corpo = conexao.read(tamanho)
     if not corpo or len(corpo) != tamanho:
         raise ValueError("Resposta incompleta")
